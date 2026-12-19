@@ -216,13 +216,17 @@ func detectDefaultMTAPath() (string, bool) {
 // promptForPath pyta użytkownika o ścieżkę do katalogu logs i waliduje ją.
 // Ponawia pytanie, dopóki nie dostanie poprawnego katalogu (lub użytkownik
 // nie przerwie programu Ctrl+C).
-func promptForPath(reader *bufio.Reader) string {
+//
+// Zwraca błąd, gdy wejście się skończyło (EOF) — np. przy uruchomieniu
+// z harmonogramu zadań bez konsoli. Wcześniej pętla w takiej sytuacji
+// kręciła się w nieskończoność, bo ReadString w kółko zwracał io.EOF.
+func promptForPath(reader *bufio.Reader) (string, error) {
 	for {
 		fmt.Print("Podaj pełną ścieżkę do katalogu 'logs' Twojej instalacji MTA:SA: ")
 		line, err := reader.ReadString('\n')
-		if err != nil {
-			fmt.Println("Nie udało się odczytać danych wejściowych, spróbuj ponownie.")
-			continue
+		if err != nil && line == "" {
+			fmt.Println()
+			return "", fmt.Errorf("brak danych wejściowych — nie można zapytać o ścieżkę do MTA (uruchom program w konsoli albo popraw mta_path w config.json): %w", err)
 		}
 		path := strings.TrimSpace(line)
 		path = strings.Trim(path, `"`) // gdyby ktoś wkleił ścieżkę w cudzysłowie
@@ -235,9 +239,8 @@ func promptForPath(reader *bufio.Reader) string {
 			fmt.Printf("Katalog %q nie istnieje. Spróbuj ponownie.\n", path)
 			continue
 		}
-		return path
+		return path, nil
 	}
-
 }
 
 // LoadOrCreateConfig to główny punkt wejścia: wczytuje istniejący config,
@@ -258,7 +261,11 @@ func LoadOrCreateConfig(reader *bufio.Reader) (*Config, error) {
 			upgradedTrackers := upgradeKnownPatterns(cfg)
 			upgradedMoneyRules := upgradeKnownMoneyRulePatterns(cfg)
 			if addedDefaults || upgradedTrackers || upgradedMoneyRules {
-				_ = cfg.Save(path)
+				// Nieudany zapis nie blokuje działania (zmiany i tak są
+				// w pamięci), ale użytkownik powinien o nim wiedzieć.
+				if err := cfg.Save(path); err != nil {
+					fmt.Println("Uwaga: nie udało się zapisać zaktualizowanego configu:", err)
+				}
 			}
 			return cfg, nil
 		}
@@ -273,7 +280,9 @@ func LoadOrCreateConfig(reader *bufio.Reader) (*Config, error) {
 		cfg.MTAPath = autoPath
 	} else {
 		fmt.Println("Nie znaleziono MTA pod domyślnymi ścieżkami.")
-		cfg.MTAPath = promptForPath(reader)
+		if cfg.MTAPath, err = promptForPath(reader); err != nil {
+			return nil, err
+		}
 	}
 
 	if len(cfg.Trackers) == 0 {

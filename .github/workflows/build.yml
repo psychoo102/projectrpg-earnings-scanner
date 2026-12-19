@@ -23,19 +23,26 @@ jobs:
         go-version: '1.26'
         cache: true
 
-    - name: Download dependencies
-      run: go mod download all
-
-    - name: Build for Windows
-      run: |
-        GOOS=windows GOARCH=amd64 \
-        go build -v \
-           -trimpath \
-           -ldflags="-s -w" \
-           -o prpg-earning-scanner.exe .
+    - name: Vet
+      run: go vet ./...
 
     - name: Test
       run: go test -v -race ./...
+
+    - name: Build for Windows
+      run: |
+        # Na tagu wersja = nazwa taga (np. v1.2.3), w pozostałych buildach
+        # dev-<krótki SHA> — widoczna na starcie programu.
+        if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          VERSION="$GITHUB_REF_NAME"
+        else
+          VERSION="dev-${GITHUB_SHA::7}"
+        fi
+        GOOS=windows GOARCH=amd64 \
+        go build -v \
+           -trimpath \
+           -ldflags="-s -w -X main.appVersion=${VERSION}" \
+           -o prpg-earning-scanner.exe .
 
     - name: Upload Artifact
       uses: actions/upload-artifact@v4

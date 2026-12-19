@@ -134,19 +134,6 @@ func newDayStats() *dayStats {
 	return &dayStats{trackers: make(map[string]*trackerHit)}
 }
 
-// processLine parsuje pojedynczą linię loga i aktualizuje stats.
-//
-// Zwraca dwie informacje diagnostyczne:
-//   - dateMatched: czy linia w ogóle miała rozpoznawalny znacznik czasu
-//     "[RRRR-MM-DD GG:MM:SS]". Jeśli to zawsze false dla całego pliku,
-//     to najczęściej oznacza złe kodowanie pliku albo inny format logów.
-//   - ruleMatched: czy linia dopasowała się do jakiejkolwiek reguły
-//     pieniężnej lub trackera (przydatne też dla trybu --watch).
-//
-// Uwaga: dla reguł pieniężnych stosujemy zasadę "pierwsze dopasowanie
-// wygrywa" (przerywamy po pierwszej pasującej regule) — dzięki temu jedna
-// linia loga nigdy nie zostanie policzona podwójnie, nawet gdyby dwie
-// reguły przypadkiem się pokrywały.
 // matchDate sprawdza, czy linia ma rozpoznawalny znacznik czasu
 // "[RRRR-MM-DD GG:MM:SS]" i jeśli tak, zwraca datę oraz resztę linii.
 func matchDate(line string) (date string, rest string, ok bool) {
@@ -272,14 +259,18 @@ func looksLikeMoneyEvent(line string) bool {
 // (linia po linii — patrz encoding.go), po czym przepuszcza każdą linię
 // przez processLine (proste reguły jednoliniowe) oraz przez tradeState
 // (wieloliniowe sekwencje wymiany P2P — patrz trade.go).
-func parseFile(path string, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker) (parseSummary, error) {
+//
+// Zwraca też kursor (offset + odcisk przeczytanej treści), od którego tryb
+// --watch może kontynuować czytanie tego pliku bez luki i bez dubli.
+func parseFile(path string, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker) (parseSummary, logCursor, error) {
 	var summary parseSummary
 	var trade tradeState
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return summary, err
+		return summary, logCursor{}, err
 	}
+	cursor := newLogCursor(raw)
 	data := decodeFileBytes(raw)
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -312,5 +303,5 @@ func parseFile(path string, stats map[string]*dayStats, moneyRules []compiledMon
 			summary.sampleNearMissLine = line
 		}
 	}
-	return summary, scanner.Err()
+	return summary, cursor, scanner.Err()
 }

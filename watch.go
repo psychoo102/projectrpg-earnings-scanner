@@ -6,120 +6,185 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-// watchPollInterval określa, jak często sprawdzamy pliki logów pod kątem
+// watchPollInterval określa, jak często sprawdzamy plik logu pod kątem
 // nowych linii w trybie --watch. MTA dopisuje do loga na bieżąco, więc
 // zwykłe odpytywanie o rozmiar pliku (bez zewnętrznych zależności typu
 // fsnotify) w zupełności wystarcza.
 const watchPollInterval = 2 * time.Second
 
-// watchState pamięta, ile bajtów danego pliku już przeczytaliśmy,
-// żeby przy kolejnym sprawdzeniu doczytać tylko nowy fragment ("tail -f"),
-// oraz stan sekwencji wymiany P2P (tradeState) — sekwencja ta może zostać
-// dopisana w kilku kolejnych odczytach, więc jej stan musi przetrwać
-// między nimi, osobno dla każdego pliku.
-type watchState struct {
-	offset int64
-	trade  tradeState
+const (
+	// currentLogName to plik, do którego MTA pisze w bieżącej sesji gry.
+	// Tylko jego śledzimy na żywo — zrotowane console.log.N są zamknięte
+	// i zostały już przetworzone przez pełny skan w main().
+	currentLogName = "console.log"
+	// rotatedLogName to nazwa, pod którą MTA przenosi poprzedni console.log
+	// przy starcie nowej sesji gry.
+	rotatedLogName = "console.log.1"
+	// fingerprintSize to liczba bajtów z początku pliku, po których
+	// rozpoznajemy, czy console.log to wciąż TEN SAM plik. Pierwsze linie
+	// loga zawierają znaczniki czasu startu sesji, więc nowy plik po
+	// restarcie gry ma inny początek — nawet jeśli zdążył urosnąć powyżej
+	// zapamiętanego offsetu (samo porównanie rozmiaru by tego nie wykryło).
+	fingerprintSize = 512
+)
+
+// logCursor pamięta, dokąd przeczytaliśmy dany plik ("tail -f") oraz jego
+// "odcisk" (pierwsze bajty), żeby wykryć podmianę pliku przez rotację.
+type logCursor struct {
+	offset      int64
+	fingerprint []byte
 }
 
-// runWatch uruchamia się w pętli: co watchPollInterval sprawdza katalog
-// logów, doczytuje nowe linie z najnowszego pliku (a także z ewentualnych
-// nowo utworzonych plików console*.log, np. po restarcie gry) i na bieżąco
-// aktualizuje stats oraz raport.txt. Powiadamia w konsoli o każdym
-// wykrytym trackerze (np. "Nagroda dzienna").
+// newLogCursor tworzy kursor dla treści, która została już przetworzona
+// (np. przez pełny skan w main()).
+func newLogCursor(data []byte) logCursor {
+	n := len(data)
+	if n > fingerprintSize {
+		n = fingerprintSize
+	}
+	return logCursor{offset: int64(len(data)), fingerprint: bytes.Clone(data[:n])}
+}
+
+// watchState to kursor bieżącego console.log plus stan sekwencji wymiany
+// P2P (tradeState) — sekwencja ta może zostać dopisana w kilku kolejnych
+// odczytach, więc jej stan musi przetrwać między nimi.
+type watchState struct {
+	logCursor
+	trade tradeState
+}
+
+// runWatch uruchamia się w pętli: co watchPollInterval doczytuje nowe linie
+// z console.log i na bieżąco aktualizuje stats oraz raport. Powiadamia
+// w konsoli o każdym wykrytym zdarzeniu.
+//
+// start to kursor z pełnego skanu w main() — dzięki niemu linie dopisane
+// między skanem a startem obserwacji (np. gdy użytkownik siedział w menu)
+// nie przepadają.
 //
 // Działa w pętli nieskończonej — zatrzymanie przez Ctrl+C.
-func runWatch(logDir string, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker, reportPath string) error {
-	states := make(map[string]*watchState)
+func runWatch(logDir string, start logCursor, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker, reportPath string) error {
+	st := &watchState{logCursor: start}
 	trackerNames := trackerNamesFrom(trackers)
 
 	fmt.Println("Tryb obserwacji uruchomiony (Ctrl+C aby zakończyć).")
 	fmt.Printf("Sprawdzam zmiany w logach co %s...\n\n", watchPollInterval)
 
 	for {
-		files, err := getLogFiles(logDir)
+		matched, err := pollLog(logDir, st, stats, moneyRules, trackers)
 		if err != nil {
-			fmt.Printf("Błąd odczytu katalogu logów: %v\n", err)
-			time.Sleep(watchPollInterval)
-			continue
+			fmt.Printf("Błąd odczytu logów: %v\n", err)
 		}
-
-		anyNewMatch := false
-		for _, f := range files {
-			matched, err := readNewLines(f, states, stats, moneyRules, trackers)
-			if err != nil {
-				fmt.Printf("Błąd odczytu %s: %v\n", f, err)
-				continue
-			}
-			if matched {
-				anyNewMatch = true
-			}
-		}
-
-		if anyNewMatch {
+		if matched {
 			if err := writeReport(reportPath, stats, trackerNames); err != nil {
 				fmt.Printf("Błąd zapisu raportu: %v\n", err)
 			} else {
-				fmt.Printf("[%s] raport.txt zaktualizowany\n", time.Now().Format("15:04:05"))
+				fmt.Printf("[%s] %s zaktualizowany\n", time.Now().Format("15:04:05"), reportPath)
 			}
 		}
-
 		time.Sleep(watchPollInterval)
 	}
 }
 
-// readNewLines doczytuje fragment pliku, który pojawił się od ostatniego
-// sprawdzenia, i przepuszcza nowe linie przez processLine. Zwraca true,
-// jeśli którakolwiek nowa linia coś dopasowała (zarobek lub tracker).
-func readNewLines(path string, states map[string]*watchState, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker) (bool, error) {
+// pollLog wykonuje jedno sprawdzenie console.log. Jeśli wykryje, że plik
+// został podmieniony (restart gry => rotacja), najpierw dokańcza czytanie
+// starego pliku (już jako console.log.1), a potem czyta nowy od początku.
+func pollLog(logDir string, st *watchState, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker) (bool, error) {
+	path := filepath.Join(logDir, currentLogName)
 	info, err := os.Stat(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil // gra jeszcze nie utworzyła loga
+		}
 		return false, err
 	}
 
-	st, known := states[path]
-	if !known {
-		// Nowo zauważony plik: zaczynamy śledzić od jego bieżącego końca,
-		// żeby nie zalać konsoli powiadomieniami o starych wpisach.
-		// Wyjątek: jeśli to jedyny/najnowszy plik przy starcie, dane i tak
-		// trafiły już do stats przez wcześniejszy pełny skan w main().
-		st = &watchState{offset: info.Size()}
-		states[path] = st
-		return false, nil
+	matchedAny := false
+	if isReplaced(path, info.Size(), st.logCursor) {
+		// Doczytujemy ogon poprzedniej sesji, jeśli MTA przeniosło stary
+		// plik pod console.log.1 i rozpoznajemy go po odcisku.
+		oldPath := filepath.Join(logDir, rotatedLogName)
+		if len(st.fingerprint) > 0 && hasPrefix(oldPath, st.fingerprint) {
+			if m, err := consumeNewLines(oldPath, st, stats, moneyRules, trackers, true); err == nil && m {
+				matchedAny = true
+			}
+		}
+		fmt.Println("Wykryto nową sesję gry (nowy console.log) — czytam go od początku.")
+		*st = watchState{}
 	}
 
-	if info.Size() < st.offset {
-		// Plik został obcięty/nadpisany (np. nowa sesja gry nadpisała
-		// console.log) — czytamy od nowa.
-		st.offset = 0
-	}
-	if info.Size() == st.offset {
-		return false, nil
-	}
+	m, err := consumeNewLines(path, st, stats, moneyRules, trackers, false)
+	return matchedAny || m, err
+}
 
+// isReplaced sprawdza, czy pod ścieżką leży już inny plik niż ten, który
+// śledził kursor: plik się skurczył albo zmienił mu się początek.
+func isReplaced(path string, size int64, c logCursor) bool {
+	if size < c.offset {
+		return true
+	}
+	return len(c.fingerprint) > 0 && !hasPrefix(path, c.fingerprint)
+}
+
+// hasPrefix sprawdza, czy plik zaczyna się dokładnie od podanych bajtów.
+func hasPrefix(path string, prefix []byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, len(prefix))
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return false
+	}
+	return bytes.Equal(buf, prefix)
+}
+
+// consumeNewLines doczytuje fragment pliku od st.offset i przepuszcza nowe
+// linie przez processLine oraz parser wymian. Zwraca true, jeśli którakolwiek
+// nowa linia coś dopasowała.
+//
+// Jeśli final == false (plik wciąż jest zapisywany przez grę), przetwarzamy
+// tylko PEŁNE linie zakończone '\n'. Ostatnia, niedokończona linia zostaje
+// na następny odczyt — inaczej np. "Otrzymałeś 55.20$ [+119%]" złapane
+// w trakcie zapisu zostałoby policzone bez dopisywanego chwilę później
+// "+119 XP", a reszta linii przepadłaby jako linia bez znacznika czasu.
+func consumeNewLines(path string, st *watchState, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker, final bool) (bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
 	defer file.Close()
 
-	if _, err := file.Seek(st.offset, 0); err != nil {
+	if _, err := file.Seek(st.offset, io.SeekStart); err != nil {
 		return false, err
 	}
-
-	// Czytamy cały nowy fragment naraz i dekodujemy jego kodowanie
-	// (patrz encoding.go) — Windows-1250 jest kodowaniem jednobajtowym,
-	// więc dekodowanie fragmentu pliku (bez kontekstu całości) jest
-	// bezpieczne i nie wymaga znajomości reszty pliku.
 	raw, err := io.ReadAll(file)
 	if err != nil {
 		return false, err
 	}
-	data := decodeFileBytes(raw)
+	if !final {
+		end := bytes.LastIndexByte(raw, '\n')
+		if end < 0 {
+			return false, nil // brak pełnej nowej linii
+		}
+		raw = raw[:end+1]
+	}
+	if len(raw) == 0 {
+		return false, nil
+	}
+
+	// Dekodujemy kodowanie fragmentu (patrz encoding.go) — Windows-1250 jest
+	// jednobajtowe, a UTF-8 rozpoznajemy linia po linii, więc dekodowanie
+	// samego fragmentu jest bezpieczne.
+	data := raw
+	if st.offset == 0 {
+		data = decodeFileBytes(raw)
+	}
 
 	matchedAny := false
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -143,7 +208,7 @@ func readNewLines(path string, states map[string]*watchState, stats map[string]*
 			if tradeNotify != "" {
 				fmt.Print(tradeNotify)
 			} else {
-				notifyMatch(line, moneyRules, trackers)
+				notifyMatch(rest, moneyRules, trackers)
 			}
 		}
 	}
@@ -151,20 +216,24 @@ func readNewLines(path string, states map[string]*watchState, stats map[string]*
 		return matchedAny, err
 	}
 
+	// Uzupełniamy odcisk, dopóki plik jest krótszy niż fingerprintSize.
+	if len(st.fingerprint) < fingerprintSize {
+		need := fingerprintSize - len(st.fingerprint)
+		if need > len(raw) {
+			need = len(raw)
+		}
+		if int64(len(st.fingerprint)) == st.offset {
+			st.fingerprint = append(st.fingerprint, raw[:need]...)
+		}
+	}
 	st.offset += int64(len(raw))
 	return matchedAny, nil
 }
 
-// notifyMatch wypisuje na konsoli krótkie powiadomienie, gdy linia
-// pasuje do któregoś z trackerów lub reguł pieniężnych (przydatne w trybie
-// --watch, żeby zobaczyć na żywo np. "💰 Sprzedaż towaru (6748.80$)" albo
-// "🎉 Nagroda dzienna").
-func notifyMatch(line string, moneyRules []compiledMoneyRule, trackers []compiledTracker) {
-	rest := line
-	if m := dateRe.FindStringSubmatch(line); m != nil {
-		rest = m[2]
-	}
-
+// notifyMatch wypisuje na konsoli krótkie powiadomienie, gdy linia (już bez
+// znacznika czasu) pasuje do któregoś z trackerów lub reguł pieniężnych,
+// np. "💰 Sprzedaż towaru (6748.80$)" albo "🎉 Wykryto: Nagroda dzienna".
+func notifyMatch(rest string, moneyRules []compiledMoneyRule, trackers []compiledTracker) {
 	for _, r := range moneyRules {
 		rm := r.Re.FindStringSubmatch(rest)
 		if rm == nil {

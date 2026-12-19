@@ -162,15 +162,20 @@ scanner.exe --watch
 ```
 
 Program po wygenerowaniu pierwszego raportu przechodzi w tryb ciągłej
-obserwacji: co 2 sekundy sprawdza, czy w plikach logów pojawiły się nowe
-linie (również w nowo utworzonych plikach `console_*.log`, np. po
-restarcie gry), na bieżąco aktualizuje statystyki i `raport.txt`, oraz
-wypisuje w konsoli powiadomienie przy każdym wykrytym trackerze, np.:
+obserwacji: co 2 sekundy doczytuje nowe linie z bieżącego `console.log`
+(kontynuując dokładnie od miejsca, w którym skończył pełny skan), na
+bieżąco aktualizuje statystyki i `raport.txt`, oraz wypisuje w konsoli
+powiadomienie przy każdym wykrytym zdarzeniu, np.:
 
 ```
   🎉 Wykryto: Nagroda dzienna
 [07:00:12] raport.txt zaktualizowany
 ```
+
+Po restarcie gry MTA przenosi stary log do `console.log.1` i zaczyna nowy
+`console.log` — program to wykrywa (po początku pliku, nie tylko po
+rozmiarze), dokańcza czytanie poprzedniej sesji i zaczyna czytać nowy plik
+od początku. Linie są liczone dopiero, gdy gra zapisze je w całości.
 
 Zatrzymanie: `Ctrl+C`.
 

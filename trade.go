@@ -52,16 +52,22 @@ func (ts *tradeState) processLine(date, rest string, stats map[string]*dayStats)
 		return false
 	}
 
+	// Nagłówek "Otrzymałeś:" zawsze otwiera NOWĄ wymianę. Zerujemy cały
+	// stan, a nie tylko sekcję — inaczej kwoty z poprzedniej, anulowanej
+	// wymiany (bez "Wymiana zakończona sukcesem.") zostałyby doliczone do
+	// następnej, udanej wymiany.
 	if strings.Contains(rest, tradeReceivingHint) {
-		ts.active = true
-		ts.date = date
-		ts.section = "receiving"
+		*ts = tradeState{active: true, date: date, section: "receiving"}
 		return true
 	}
 
+	// "Oddając:" jest kontynuacją bieżącej wymiany tylko wtedy, gdy przed
+	// chwilą była sekcja "Otrzymałeś:". W każdym innym przypadku to początek
+	// nowej wymiany (np. tylko z sekcją oddawania) — też zerujemy stan.
 	if strings.Contains(rest, tradeGivingHint) {
-		ts.active = true
-		ts.date = date
+		if ts.section != "receiving" {
+			*ts = tradeState{active: true, date: date}
+		}
 		ts.section = "giving"
 		return true
 	}
