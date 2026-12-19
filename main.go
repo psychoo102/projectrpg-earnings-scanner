@@ -70,10 +70,6 @@ func trackerStatus(d *dayStats, name string) string {
 	return "NIE"
 }
 
-// writeReport zapisuje bieżący stan stats do pliku raportu (nadpisując go).
-// trackerNames to lista WSZYSTKICH skonfigurowanych trackerów — dzięki temu
-// dzień, w którym np. nagroda dzienna NIE została odebrana, też to jawnie
-// pokazuje, zamiast po prostu pomijać tracker w tym dniu.
 // logFileSortKey zwraca klucz sortowania dla nazwy pliku loga: 0 dla
 // bieżącego "console.log", a numer rotacji dla "console.log.N" — dzięki
 // temu sortowanie jest numeryczne, a nie alfabetyczne (co błędnie
@@ -94,7 +90,11 @@ func logFileSortKey(path string) int {
 	return n
 }
 
-func writeReport(path string, stats map[string]*dayStats, trackerNames []string) error {
+// writeReport zapisuje bieżący stan stats do pliku raportu (nadpisując go).
+// trackerNames to lista WSZYSTKICH skonfigurowanych trackerów — dzięki temu
+// dzień, w którym np. nagroda dzienna NIE została odebrana, też to jawnie
+// pokazuje, zamiast po prostu pomijać tracker w tym dniu.
+func writeReport(path string, stats map[string]*dayStats, trackerNames []string) (err error) {
 	var dates []string
 	for d := range stats {
 		dates = append(dates, d)
@@ -105,10 +105,20 @@ func writeReport(path string, stats map[string]*dayStats, trackerNames []string)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	// Błąd zapisu na dysk (pełny dysk, plik otwarty w Excelu itd.) wychodzi
+	// często dopiero przy Flush/Close — nie możemy go po cichu zgubić.
+	defer func() {
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+	}()
 
 	w := bufio.NewWriter(out)
-	defer w.Flush()
+	defer func() {
+		if ferr := w.Flush(); err == nil {
+			err = ferr
+		}
+	}()
 
 	fmt.Fprintln(w, "=== RAPORT DZIENNY ===")
 
@@ -161,7 +171,7 @@ func formatCSVNumber(v float64) string {
 // otwarcia w Excelu/Arkuszach Google. Separator ';' i przecinek dziesiętny
 // dobrane pod polską wersję Excela; plik ma BOM, żeby polskie znaki
 // wyświetlały się poprawnie.
-func writeCSVReport(path string, stats map[string]*dayStats, trackerNames []string) error {
+func writeCSVReport(path string, stats map[string]*dayStats, trackerNames []string) (err error) {
 	var dates []string
 	for d := range stats {
 		dates = append(dates, d)
@@ -172,7 +182,11 @@ func writeCSVReport(path string, stats map[string]*dayStats, trackerNames []stri
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	defer func() {
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+	}()
 
 	if _, err := out.WriteString("\ufeff"); err != nil {
 		return err
@@ -180,7 +194,6 @@ func writeCSVReport(path string, stats map[string]*dayStats, trackerNames []stri
 
 	w := csv.NewWriter(out)
 	w.Comma = ';'
-	defer w.Flush()
 
 	header := append([]string{"Data", "Przychod", "Wydatki", "Netto", "XP"}, trackerNames...)
 	if err := w.Write(header); err != nil {
@@ -232,13 +245,16 @@ func writeCSVReport(path string, stats map[string]*dayStats, trackerNames []stri
 		return err
 	}
 
+	// Flush MUSI być przed w.Error() — wcześniej był w defer, więc błąd
+	// zapisu ostatnich (zbuforowanych) wierszy nigdy nie był sprawdzany.
+	w.Flush()
 	return w.Error()
 }
 
 // runInteractiveMenu pokazuje proste menu tekstowe i wykonuje wybraną akcję.
 // Używane, gdy program uruchomiono bez żadnych flag sterujących trybem
 // (czyli najczęściej: zwykłe podwójne kliknięcie .exe).
-func runInteractiveMenu(reader *bufio.Reader, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker, cfg *Config, reportPath, csvPath string) error {
+func runInteractiveMenu(reader *bufio.Reader, stats map[string]*dayStats, moneyRules []compiledMoneyRule, trackers []compiledTracker, cfg *Config, watchStart logCursor, reportPath, csvPath string) error {
 	names := trackerNamesFrom(trackers)
 
 	for {
@@ -277,7 +293,7 @@ func runInteractiveMenu(reader *bufio.Reader, stats map[string]*dayStats, moneyR
 				return err
 			}
 			fmt.Println("Raport wygenerowany:", reportPath)
-			return runWatch(cfg.MTAPath, stats, moneyRules, trackers, reportPath)
+			return runWatch(cfg.MTAPath, watchStart, stats, moneyRules, trackers, reportPath)
 
 		case "4":
 			if err := writeReport(reportPath, stats, names); err != nil {
@@ -299,11 +315,6 @@ func runInteractiveMenu(reader *bufio.Reader, stats map[string]*dayStats, moneyR
 	}
 }
 
-// printParseDiagnostics wypisuje krótkie podsumowanie parsowania logów oraz,
-// jeśli coś wygląda podejrzanie (zero rozpoznanych linii, zero dopasowanych
-// reguł mimo poprawnych znaczników czasu), praktyczne wskazówki — żeby przy
-// zgłoszeniu "program nic nie pokazuje" dało się to zdiagnozować z samego
-// komunikatu, bez proszenia użytkownika o pliki.
 // printActiveRules wypisuje, ile reguł/trackerów faktycznie się skompilowało
 // z config.json. Jeśli ta liczba jest niższa niż oczekujesz (albo zerowa),
 // to znaczy że któreś wpisy zostały po cichu odrzucone wcześniej (patrz
@@ -322,6 +333,11 @@ func printActiveRules(moneyRules []compiledMoneyRule, trackers []compiledTracker
 	fmt.Printf("Aktywne trackery (%d): %s\n\n", len(trackerNames), strings.Join(trackerNames, ", "))
 }
 
+// printParseDiagnostics wypisuje krótkie podsumowanie parsowania logów oraz,
+// jeśli coś wygląda podejrzanie (zero rozpoznanych linii, zero dopasowanych
+// reguł mimo poprawnych znaczników czasu), praktyczne wskazówki — żeby przy
+// zgłoszeniu "program nic nie pokazuje" dało się to zdiagnozować z samego
+// komunikatu, bez proszenia użytkownika o pliki.
 func printParseDiagnostics(s parseSummary) {
 	fmt.Printf("Przetworzono %d linii logów (rozpoznany znacznik czasu: %d, dopasowane zdarzenia: %d)\n",
 		s.lines, s.dateMatched, s.ruleMatched)
@@ -363,8 +379,12 @@ func printParseDiagnostics(s parseSummary) {
 // żeby przy problemach dało się jednoznacznie stwierdzić, czy uruchomiony
 // .exe faktycznie odpowiada najnowszym plikom źródłowym, bez zgadywania
 // (np. czy build w GoLandzie/CI nie użył starego cache).
-// Podbijaj tę wartość przy każdej istotnej zmianie.
-const appVersion = "1.2.3-dev (filtr wiadomości czatu + obsługa XP/EXP + nagroda dzienna w dowolnej walucie)"
+// To zmienna (nie stała), żeby CI mogło wstrzyknąć wersję z taga gita:
+//
+//	go build -ldflags="-X main.appVersion=v1.2.3" .
+//
+// Lokalne buildy bez tej flagi pokazują poniższą wartość domyślną.
+var appVersion = "1.2.3-dev"
 
 func main() {
 	fmt.Println("ProjectRPG Earnings Scanner —", appVersion)
@@ -385,10 +405,19 @@ func main() {
 
 	reader := bufio.NewReader(os.Stdin)
 
+	// W trybie automatycznym (harmonogram zadań, skrypt) nie czekamy na
+	// Enter — inaczej zadanie wisiałoby w nieskończoność, a o sukcesie/
+	// porażce i tak informuje kod wyjścia procesu.
+	pause := func() {
+		if !nonInteractive {
+			pauseBeforeExit(reader)
+		}
+	}
+
 	if *setPath {
 		if err := resetPath(reader); err != nil {
 			fmt.Println("Błąd:", err)
-			pauseBeforeExit(reader)
+			pause()
 			os.Exit(1)
 		}
 	}
@@ -396,7 +425,7 @@ func main() {
 	cfg, err := LoadOrCreateConfig(reader)
 	if err != nil {
 		fmt.Println("Błąd konfiguracji:", err)
-		pauseBeforeExit(reader)
+		pause()
 		os.Exit(1)
 	}
 
@@ -407,20 +436,26 @@ func main() {
 	files, err := getLogFiles(cfg.MTAPath)
 	if err != nil {
 		fmt.Println("Nie udało się odczytać katalogu logów:", err)
-		pauseBeforeExit(reader)
+		pause()
 		os.Exit(1)
 	}
 	if len(files) == 0 {
 		fmt.Println("Nie znaleziono żadnych plików console*.log w:", cfg.MTAPath)
-		pauseBeforeExit(reader)
+		pause()
 		os.Exit(1)
 	}
 
 	stats := make(map[string]*dayStats)
 	var totalSummary parseSummary
+	// watchStart to miejsce, w którym pełny skan skończył czytać bieżący
+	// console.log — tryb --watch kontynuuje dokładnie od tego punktu.
+	var watchStart logCursor
 	for _, f := range files {
-		summary, err := parseFile(f, stats, moneyRules, trackers)
+		summary, cursor, err := parseFile(f, stats, moneyRules, trackers)
 		totalSummary.add(summary)
+		if filepath.Base(f) == currentLogName && err == nil {
+			watchStart = cursor
+		}
 		if err != nil {
 			// Jeden uszkodzony/zablokowany plik nie powinien wywalać
 			// całego raportu — informujemy i kontynuujemy z resztą.
@@ -434,7 +469,7 @@ func main() {
 
 		if err := writeReport(*reportFlag, stats, names); err != nil {
 			fmt.Println("Błąd zapisu raportu:", err)
-			pauseBeforeExit(reader)
+			pause()
 			os.Exit(1)
 		}
 		fmt.Println("Raport wygenerowany:", *reportFlag)
@@ -442,33 +477,31 @@ func main() {
 		if flagsGiven["csv"] {
 			if err := writeCSVReport(*csvFlag, stats, names); err != nil {
 				fmt.Println("Błąd zapisu CSV:", err)
-				pauseBeforeExit(reader)
+				pause()
 				os.Exit(1)
 			}
 			fmt.Println("Plik CSV wygenerowany:", *csvFlag)
 		}
 
 		if *watch {
-			if err := runWatch(cfg.MTAPath, stats, moneyRules, trackers, *reportFlag); err != nil {
+			if err := runWatch(cfg.MTAPath, watchStart, stats, moneyRules, trackers, *reportFlag); err != nil {
 				fmt.Println("Błąd trybu obserwacji:", err)
-				pauseBeforeExit(reader)
+				pause()
 				os.Exit(1)
 			}
 			return
 		}
-
-		pauseBeforeExit(reader)
 		return
 	}
 
 	// Brak flag sterujących trybem => zwykłe podwójne kliknięcie .exe.
 	// Pytamy, co użytkownik chce zrobić, zamiast zgadywać.
-	if err := runInteractiveMenu(reader, stats, moneyRules, trackers, cfg, *reportFlag, *csvFlag); err != nil {
+	if err := runInteractiveMenu(reader, stats, moneyRules, trackers, cfg, watchStart, *reportFlag, *csvFlag); err != nil {
 		fmt.Println("Błąd:", err)
-		pauseBeforeExit(reader)
+		pause()
 		os.Exit(1)
 	}
-	pauseBeforeExit(reader)
+	pause()
 }
 
 // resetPath pozwala użytkownikowi ręcznie nadpisać zapisaną ścieżkę do MTA
@@ -483,7 +516,9 @@ func resetPath(reader *bufio.Reader) error {
 		cfg = &Config{Trackers: defaultTrackers(), MoneyRules: defaultMoneyRules()}
 	}
 	fmt.Println("Ustawianie nowej ścieżki do katalogu logów MTA.")
-	cfg.MTAPath = promptForPath(reader)
+	if cfg.MTAPath, err = promptForPath(reader); err != nil {
+		return err
+	}
 	return cfg.Save(path)
 }
 
